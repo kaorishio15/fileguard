@@ -29,10 +29,20 @@ if __name__ == "__main__":
         filepath = sys.argv[2]
         with open(filepath, "rb") as f:
             res = analyze_file(f.read(), filepath)
+        stats = res.get("stats", {})
         print(f"\n--- FileGuard Analysis ---")
         print(f"File:      {res['filename']}")
         print(f"SHA-256:    {res['sha256']}")
+        print(f"Type:       {res['detected_type']}")
+        print(f"Entropy:    {res['entropy']}/8.0")
         print(f"Risk Score: {res['risk_score']} / 100 ({res['severity']})")
+        print(
+            f"Stats:      {stats.get('indicators_evaluated', 0)} rules evaluated | "
+            f"{stats.get('files_inspected', 1)} files inspected | "
+            f"{stats.get('archive_members_scanned', 0)} archive members | "
+            f"depth {stats.get('max_archive_depth', 0)} | "
+            f"{stats.get('elapsed_ms', 0)} ms"
+        )
         print(f"Indicators: {len(res['indicators'])}")
         for ind in res['indicators']:
             print(f"  - [{ind['rule']}] (+{ind['points']} pts): {ind['evidence']}")

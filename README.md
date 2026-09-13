@@ -7,13 +7,18 @@ It inspects untrusted files for potential malware or phishing indicators **witho
 ## Features
 
 * SHA-256 file hashing
-* Shannon entropy analysis
-* Magic-byte file type detection
-* File extension mismatch detection
-* Double-extension detection
-* PDF JavaScript inspection
-* ZIP archive inspection
+* Shannon entropy analysis (skips naturally compressed formats)
+* Magic-byte file type detection across 10 signatures
+* 14 weighted security indicators per scan
+* File extension mismatch and double-extension detection
+* Right-to-left override (RTLO) filename spoofing detection
+* PDF JavaScript, Launch, and OpenAction inspection
+* Suspicious command-string heuristics (PowerShell, WScript, eval)
+* OLE / Office macro-enabled document detection
+* Recursive ZIP inspection up to 6 levels and 128 members per upload
+* Zip-slip path traversal, hidden members, nested archives, and zip-bomb ratio checks
 * Explainable risk scoring and evidence
+* Scan coverage stats (rules evaluated, files inspected, depth, elapsed ms)
 * Web dashboard with drag-and-drop uploads
 * Command-line interface for local scanning
 * Stateless, in-memory file processing
@@ -24,7 +29,7 @@ Shannon entropy measures how random or unpredictable a file's binary data is on 
 
 Malware authors may use packing, encryption, or obfuscation to hide malicious code from traditional signature-based detection. These techniques can make file contents appear highly random, resulting in higher entropy.
 
-FileGuard uses high entropy as a **heuristic**, not proof of malware. Legitimate compressed or encrypted files can also have high entropy, so this signal is combined with other indicators when calculating the final risk score.
+FileGuard uses high entropy as a **heuristic**, not proof of malware. Naturally compressed formats (ZIP, PNG, JPEG, GIF, RAR, 7z) are excluded from this rule so legitimate archives and images are not penalized for expected randomness.
 
 ## Project Structure
 
@@ -32,6 +37,8 @@ FileGuard uses high entropy as a **heuristic**, not proof of malware. Legitimate
 fileguard/
 ├── app.py              # Flask web server and CLI entry point
 ├── engine.py           # Static analysis and risk scoring engine
+├── generate_test_files.py
+├── test_app.py         # Unit and API tests
 ├── requirements.txt    # Project dependencies
 ├── vercel.json         # Vercel deployment configuration
 └── templates/
@@ -53,15 +60,15 @@ User File
         ┌───────────────┼───────────────┐
         │               │               │
     SHA-256        Magic Bytes       Entropy
-    Extensions     PDF Analysis      ZIP Inspection
+    Extensions     PDF / OLE         Recursive ZIP
         │               │               │
         └───────────────┼───────────────┘
                         │
                         ▼
-                   Risk Engine
+                   Risk Engine (14 indicators)
                         │
                         ▼
-              Score + Severity + Evidence
+         Score + Severity + Evidence + Scan Stats
 ```
 
 ## Getting Started
@@ -105,7 +112,7 @@ Scan a file directly from the terminal:
 python app.py scan test_files/urgent_invoice.pdf.exe
 ```
 
-The CLI returns the file's detected type, SHA-256 hash, entropy, risk score, severity level, and supporting security indicators.
+The CLI returns the file's detected type, SHA-256 hash, entropy, risk score, severity, scan coverage stats, and supporting security indicators.
 
 ## Testing
 

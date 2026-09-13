@@ -201,6 +201,26 @@
                 </div>
             </div>
 
+            <!-- analysis coverage stats -->
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div class="bg-white/60 backdrop-blur-xl border border-slate-200/80 rounded-xl p-3 shadow-lg">
+                    <p class="text-[11px] text-slate-500 font-medium mb-1">Rules Evaluated</p>
+                    <p id="stat-rules" class="text-sm font-mono font-semibold text-slate-800">0</p>
+                </div>
+                <div class="bg-white/60 backdrop-blur-xl border border-slate-200/80 rounded-xl p-3 shadow-lg">
+                    <p class="text-[11px] text-slate-500 font-medium mb-1">Files Inspected</p>
+                    <p id="stat-files" class="text-sm font-mono font-semibold text-slate-800">0</p>
+                </div>
+                <div class="bg-white/60 backdrop-blur-xl border border-slate-200/80 rounded-xl p-3 shadow-lg">
+                    <p class="text-[11px] text-slate-500 font-medium mb-1">Archive Depth</p>
+                    <p id="stat-depth" class="text-sm font-mono font-semibold text-slate-800">0</p>
+                </div>
+                <div class="bg-white/60 backdrop-blur-xl border border-slate-200/80 rounded-xl p-3 shadow-lg">
+                    <p class="text-[11px] text-slate-500 font-medium mb-1">Scan Time</p>
+                    <p id="stat-time" class="text-sm font-mono font-semibold text-slate-800">0 ms</p>
+                </div>
+            </div>
+
             <!-- evidence & heuristics list -->
             <div class="bg-white/80 backdrop-blur-xl border border-slate-200/80 rounded-2xl p-6 shadow-xl">
                 <div class="mb-4">
@@ -251,6 +271,14 @@
             const sizes = ['Bytes', 'KB', 'MB', 'GB'];
             const i = Math.floor(Math.log(bytes) / Math.log(k));
             return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+        }
+
+        function escapeHtml(value) {
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
         }
 
         fileInput.addEventListener('change', (e) => {
@@ -317,6 +345,12 @@
             mimeElem.textContent = mimeType;
             mimeElem.title = mimeType;
 
+            const stats = data.stats || {};
+            document.getElementById('stat-rules').textContent = stats.indicators_evaluated ?? 14;
+            document.getElementById('stat-files').textContent = stats.files_inspected ?? 1;
+            document.getElementById('stat-depth').textContent = stats.max_archive_depth ?? 0;
+            document.getElementById('stat-time').textContent = `${stats.elapsed_ms ?? 0} ms`;
+
             document.getElementById('risk-score-display').innerHTML = `${score}<span class="text-sm text-slate-400 font-normal">/100</span>`;
 
             // dynamic score explainer message based on score ranges
@@ -373,9 +407,15 @@
                 evidence.forEach(item => {
                     const div = document.createElement('div');
                     div.className = 'p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-start space-x-3 text-xs text-slate-700';
+                    const rule = escapeHtml(item.rule || 'INDICATOR');
+                    const points = item.points ? ` <span class="text-slate-400">(+${escapeHtml(item.points)})</span>` : '';
+                    const detail = escapeHtml(item.evidence || item.description || '');
+                    const label = typeof item === 'string'
+                        ? escapeHtml(item)
+                        : `<span class="font-mono text-cyan-700">${rule}</span>${points} — ${detail}`;
                     div.innerHTML = `
                         <span class="text-cyan-600 mt-0.5 shrink-0 font-bold">▪</span>
-                        <span class="leading-relaxed">${typeof item === 'string' ? item : (item.description || JSON.stringify(item))}</span>
+                        <span class="leading-relaxed">${label}</span>
                     `;
                     evidenceList.appendChild(div);
                 });
