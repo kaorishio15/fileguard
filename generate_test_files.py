@@ -1,6 +1,8 @@
 import os
 import zipfile
 
+from engine import EICAR_SIGNATURE, LNK_MAGIC, ONENOTE_MAGIC
+
 TEST_DIR = "test_files"
 os.makedirs(TEST_DIR, exist_ok=True)
 
@@ -25,8 +27,7 @@ with open(os.path.join(TEST_DIR, "launch_action.pdf"), "wb") as f:
 with open(os.path.join(TEST_DIR, "legacy_macro.doc"), "wb") as f:
     f.write(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"Root Entry VBA Macros")
 
-zip_path = os.path.join(TEST_DIR, "archive_payload.zip")
-with zipfile.ZipFile(zip_path, "w") as z:
+with zipfile.ZipFile(os.path.join(TEST_DIR, "archive_payload.zip"), "w") as z:
     z.writestr("hidden_script.bat", "echo 'Malicious batch script inside zip'")
 
 nested_inner = os.path.join(TEST_DIR, "_inner.zip")
@@ -37,8 +38,7 @@ with zipfile.ZipFile(os.path.join(TEST_DIR, "nested_bundle.zip"), "w") as z:
         z.writestr("inner.zip", inner.read())
 os.remove(nested_inner)
 
-bulk_path = os.path.join(TEST_DIR, "bulk_110_members.zip")
-with zipfile.ZipFile(bulk_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+with zipfile.ZipFile(os.path.join(TEST_DIR, "bulk_110_members.zip"), "w", compression=zipfile.ZIP_DEFLATED) as z:
     for index in range(110):
         z.writestr(f"docs/file_{index:03d}.txt", b"ok")
     z.writestr("docs/run.cmd", b"calc.exe")
@@ -53,5 +53,29 @@ with zipfile.ZipFile(os.path.join(TEST_DIR, "zip_slip.zip"), "w") as z:
 
 with open(os.path.join(TEST_DIR, "urgent_invoice.pdf.exe"), "wb") as f:
     f.write(b"MZ" + os.urandom(2048))
+
+with open(os.path.join(TEST_DIR, "eicar.com"), "wb") as f:
+    f.write(EICAR_SIGNATURE)
+
+with open(os.path.join(TEST_DIR, "invoice.lnk"), "wb") as f:
+    f.write(LNK_MAGIC + b"\x00" * 20 + b"powershell.exe -nop -w hidden")
+
+with open(os.path.join(TEST_DIR, "invoice.html"), "wb") as f:
+    f.write(b"<!DOCTYPE html><a download='payload.exe' href='#'></a><script>atob('QQ=='); URL.createObjectURL(blob);</script>")
+
+with open(os.path.join(TEST_DIR, "logo.svg"), "wb") as f:
+    f.write(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")
+
+iso = bytearray(32769 + 5)
+iso[32769:32774] = b"CD001"
+with open(os.path.join(TEST_DIR, "setup.iso"), "wb") as f:
+    f.write(iso)
+
+with open(os.path.join(TEST_DIR, "notes.one"), "wb") as f:
+    f.write(ONENOTE_MAGIC + b"section")
+
+with zipfile.ZipFile(os.path.join(TEST_DIR, "locked.zip"), "w") as z:
+    z.writestr("secret.txt", b"hidden")
+    z.getinfo("secret.txt").flag_bits |= 0x1
 
 print(f"Generated sample files in './{TEST_DIR}/'")

@@ -4,7 +4,11 @@ import zipfile
 import pytest
 from app import app
 from engine import (
+    EICAR_SIGNATURE,
+    LNK_MAGIC,
     MAX_ARCHIVE_MEMBERS,
+    MAX_UPLOAD_BYTES,
+    ONENOTE_MAGIC,
     SECURITY_INDICATORS,
     analyze_file,
     calculate_entropy,
@@ -24,14 +28,16 @@ def test_analyze_clean_file():
     assert result["risk_score"] == 0
     assert result["severity"] == "LOW"
     assert len(result["indicators"]) == 0
-    assert result["stats"]["indicators_evaluated"] == 14
+    assert result["stats"]["indicators_evaluated"] == len(SECURITY_INDICATORS)
+    assert result["guidance"]["next_step"]
     assert result["stats"]["files_inspected"] == 1
     assert result["stats"]["elapsed_ms"] >= 0
 
 
 def test_security_indicator_catalog_covers_resume_scope():
-    assert len(SECURITY_INDICATORS) >= 14
+    assert len(SECURITY_INDICATORS) >= 22
     assert MAX_ARCHIVE_MEMBERS >= 100
+    assert MAX_UPLOAD_BYTES >= 10 * 1024 * 1024
 
 
 def test_double_extension_detection():
@@ -133,6 +139,53 @@ def test_recursive_archive_inspects_100_plus_members():
     assert "ARCHIVE_CONTAINS_EXECUTABLE" in rules
 
 
+def test_eicar_test_file():
+    result = analyze_file(EICAR_SIGNATURE, "eicar.com")
+    rules = [ind["rule"] for ind in result["indicators"]]
+    assert "EICAR_TEST_FILE" in rules
+    assert result["risk_score"] == 0
+    assert "harmless" in result["guidance"]["next_step"].lower() or "test file" in result["guidance"]["next_step"].lower()
+
+
+def test_encrypted_archive_warning():
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("secret.txt", b"hidden")
+        archive.getinfo("secret.txt").flag_bits |= 0x1
+    result = analyze_file(buffer.getvalue(), "locked.zip")
+    rules = [ind["rule"] for ind in result["indicators"]]
+    assert "ENCRYPTED_ARCHIVE" in rules
+    assert "password" in result["guidance"]["next_step"].lower()
+
+
+def test_lnk_suspicious_target():
+    payload = LNK_MAGIC + b"\x00" * 20 + b"powershell.exe -nop -w hidden"
+    result = analyze_file(payload, "invoice.lnk")
+    rules = [ind["rule"] for ind in result["indicators"]]
+    assert "LNK_SUSPICIOUS_TARGET" in rules
+
+
+def test_html_smuggling_and_svg_script():
+    html = b"<!DOCTYPE html><a download='x.exe' href='#'></a><script>atob('QQ=='); URL.createObjectURL(blob);</script>"
+    html_result = analyze_file(html, "invoice.html")
+    assert "HTML_SMUGGLING" in [ind["rule"] for ind in html_result["indicators"]]
+
+    svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    svg_result = analyze_file(svg, "logo.svg")
+    assert "SVG_EMBEDDED_SCRIPT" in [ind["rule"] for ind in svg_result["indicators"]]
+
+
+def test_iso_and_onenote_containers():
+    iso = bytearray(32769 + 5)
+    iso[32769:32774] = b"CD001"
+    iso_result = analyze_file(bytes(iso), "setup.iso")
+    assert iso_result["detected_type"] == "application/x-iso9660-image"
+    assert "DISK_IMAGE_CONTAINER" in [ind["rule"] for ind in iso_result["indicators"]]
+
+    one_result = analyze_file(ONENOTE_MAGIC + b"section", "notes.one")
+    assert "ONENOTE_CONTAINER" in [ind["rule"] for ind in one_result["indicators"]]
+
+
 def test_zip_bomb_ratio_detection():
     buffer = io.BytesIO()
     zeros = b"\x00" * (10 * 1024 * 1024)
@@ -154,6 +207,8 @@ def test_index_route(client):
     response = client.get("/")
     assert response.status_code == 200
     assert b"FileGuard" in response.data
+    assert b"local-scan" in response.data
+    assert b"Privacy" in response.data
 
 
 def test_scan_api_no_file(client):
@@ -173,4 +228,18 @@ def test_scan_api_valid_file(client):
     assert json_data["filename"] == "urgent_invoice.pdf.exe"
     assert json_data["severity"] in ["HIGH", "CRITICAL"]
     assert len(json_data["indicators"]) >= 2
-    assert json_data["stats"]["indicators_evaluated"] == 14
+    assert json_data["stats"]["indicators_evaluated"] == len(SECURITY_INDICATORS)
+    assert json_data["guidance"]["next_step"]
+    assert json_data["privacy"]["files_stored"] is False
+
+
+def test_scan_api_file_too_large(client):
+    data = {"file": (io.BytesIO(b"a" * (MAX_UPLOAD_BYTES + 1)), "huge.bin")}
+    response = client.post("/api/scan", data=data, content_type="multipart/form-data")
+    assert response.status_code == 413
+
+
+def test_hash_lookup_rejects_file_bytes(client):
+    response = client.post("/api/hash-lookup", json={"sha256": "not-a-hash"})
+    assert response.status_code == 400
+    assert b"hash" in response.data.lower()

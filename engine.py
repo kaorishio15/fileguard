@@ -3,11 +3,11 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import struct
 import time
 import zipfile
 from collections import Counter
 
-# Public catalog — every uploaded file is evaluated against these rules.
 SECURITY_INDICATORS = [
     "DOUBLE_EXTENSION",
     "EXT_MISMATCH",
@@ -23,13 +23,29 @@ SECURITY_INDICATORS = [
     "PATH_TRAVERSAL",
     "ZIP_BOMB_RATIO",
     "HIDDEN_ARCHIVE_MEMBER",
+    "ENCRYPTED_ARCHIVE",
+    "LNK_SUSPICIOUS_TARGET",
+    "HTML_SMUGGLING",
+    "SVG_EMBEDDED_SCRIPT",
+    "DISK_IMAGE_CONTAINER",
+    "ONENOTE_CONTAINER",
+    "PE_INVALID_HEADER",
+    "EICAR_TEST_FILE",
 ]
 
 MAX_ARCHIVE_MEMBERS = 128
 MAX_ARCHIVE_DEPTH = 6
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+MAX_ANALYZE_SECONDS = 2.5
 ZIP_BOMB_RATIO_THRESHOLD = 100
 ZIP_BOMB_UNCOMPRESSED_MIN = 10 * 1024 * 1024
+
+EICAR_SIGNATURE = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00"
+ONENOTE_MAGIC = bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3")
+ISO_MAGIC = b"CD001"
+ISO_OFFSETS = (32769, 34817, 37633)
 
 MAGIC_SIGNATURES = [
     (b"MZ", "application/x-dosexec", "PE Executable"),
@@ -37,6 +53,8 @@ MAGIC_SIGNATURES = [
     (b"%PDF", "application/pdf", "PDF Document"),
     (b"PK\x03\x04", "application/zip", "ZIP Archive"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "application/x-ole-storage", "OLE Compound Document"),
+    (LNK_MAGIC, "application/x-ms-shortcut", "Windows Shortcut"),
+    (ONENOTE_MAGIC, "application/onenote", "OneNote Section"),
     (b"\x89PNG", "image/png", "PNG Image"),
     (b"\xff\xd8\xff", "image/jpeg", "JPEG Image"),
     (b"GIF8", "image/gif", "GIF Image"),
@@ -44,9 +62,11 @@ MAGIC_SIGNATURES = [
     (b"7z\xbc\xaf\x27\x1c", "application/x-7z-compressed", "7z Archive"),
 ]
 
-EXECUTABLE_EXTS = {".exe", ".dll", ".vbs", ".bat", ".cmd", ".ps1", ".js", ".scr", ".msi", ".com"}
+EXECUTABLE_EXTS = {
+    ".exe", ".dll", ".vbs", ".bat", ".cmd", ".ps1", ".js", ".scr", ".msi", ".com",
+    ".lnk", ".hta", ".iso", ".img", ".one",
+}
 DOCUMENT_EXTS = {".pdf", ".docx", ".xlsx", ".docm", ".xlsm", ".txt", ".png", ".jpg", ".jpeg", ".gif"}
-ARCHIVE_EXTS = {".zip", ".jar", ".docx", ".xlsx", ".docm", ".xlsm", ".pptx"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 
 MACRO_MEMBER_MARKERS = (
@@ -69,6 +89,16 @@ SUSPICIOUS_COMMAND_MARKERS = (
     "document.write",
 )
 
+HTML_SMUGGLING_MARKERS = (
+    "createobjecturl",
+    "mssaveoropenblob",
+    "mssaveblob",
+    "application/octet-stream",
+    "atob(",
+    "fromcharcode",
+    "download=",
+)
+
 PDF_LAUNCH_MARKERS = ("/launch", "/openaction", "/embeddedfile")
 NATURALLY_COMPRESSED_MIMES = {
     "application/zip",
@@ -77,6 +107,39 @@ NATURALLY_COMPRESSED_MIMES = {
     "image/gif",
     "application/x-rar",
     "application/x-7z-compressed",
+    "application/x-iso9660-image",
+}
+
+INDICATOR_ADVICE = {
+    "DOUBLE_EXTENSION": "Windows may hide the real extension. Treat this as a program, not a document. Do not open it.",
+    "EXT_MISMATCH": "The name does not match the real file type. This is a common disguise. Do not open it.",
+    "RTLO_FILENAME": "The name uses a hidden Unicode trick to look like a safe document. Do not open it.",
+    "HIGH_ENTROPY": "Contents look packed or encrypted. That can be legitimate compression, or hidden malware. Be cautious.",
+    "EMBEDDED_JAVASCRIPT": "This document can run script when opened. Do not open it in a normal PDF or browser session.",
+    "PDF_LAUNCH_ACTION": "This PDF tries to launch another file or program. Close it and delete it if it was unexpected.",
+    "SUSPICIOUS_COMMAND_STRINGS": "The file mentions command-line tools used to download or run malware. Do not open it.",
+    "MACRO_ENABLED_DOCUMENT": "Macros can take over a computer. Keep macros disabled and do not enable content.",
+    "OLE_COMPOUND_DOCUMENT": "Old Office containers often carry macros. Open only if you fully trust the sender.",
+    "ARCHIVE_CONTAINS_EXECUTABLE": "This archive hides a program or script. Extract nothing from it.",
+    "NESTED_ARCHIVE": "Nested ZIPs are used to hide payloads from scanners. Inspect only in an isolated environment.",
+    "PATH_TRAVERSAL": "Member names try to write files outside the folder (zip-slip). Do not extract this archive.",
+    "ZIP_BOMB_RATIO": "This archive expands far more than it should and can freeze a computer. Do not extract it.",
+    "HIDDEN_ARCHIVE_MEMBER": "Hidden files inside archives are easy to miss. Do not extract until you list every member.",
+    "ENCRYPTED_ARCHIVE": "A password lock stops scanners (including this one) from seeing inside. Do not type a password from an unexpected email.",
+    "LNK_SUSPICIOUS_TARGET": "Windows shortcuts can silently launch programs. Do not double-click .lnk attachments.",
+    "HTML_SMUGGLING": "This page can rebuild a malware file in your browser to bypass email filters. Do not open it.",
+    "SVG_EMBEDDED_SCRIPT": "SVG images can contain script. Do not open this in a browser.",
+    "DISK_IMAGE_CONTAINER": "ISO/IMG files are used to skip Windows' 'downloaded file' warning. Do not mount unexpected disk images.",
+    "ONENOTE_CONTAINER": "OneNote files have been used to deliver malware. Do not open unexpected .one attachments.",
+    "PE_INVALID_HEADER": "This looks like a Windows program with a broken or truncated header, which is unusual. Do not run it.",
+    "EICAR_TEST_FILE": "This is the standard antivirus test file. It is harmless and used to confirm scanners work.",
+}
+
+SEVERITY_NEXT_STEP = {
+    "CRITICAL": "Do not open this file. Delete it, or only inspect it on a disposable/offline computer. Confirm with the sender using a call or text, not by opening the attachment.",
+    "HIGH": "Do not open this file until you independently trust the sender. Do not enable macros, click embedded links, or extract archives.",
+    "MEDIUM": "Pause before opening. Verify the sender on another channel. If this was unexpected, delete it.",
+    "LOW": "No strong static warning signs. This is not a guarantee of safety—still avoid opening unexpected attachments.",
 }
 
 
@@ -92,17 +155,42 @@ def detect_mime(file_bytes: bytes) -> str:
     for magic, mime, _ in MAGIC_SIGNATURES:
         if file_bytes.startswith(magic):
             return mime
+    for offset in ISO_OFFSETS:
+        if len(file_bytes) >= offset + 5 and file_bytes[offset:offset + 5] == ISO_MAGIC:
+            return "application/x-iso9660-image"
     stripped = file_bytes.lstrip().lower()
+    if stripped.startswith(b"<svg") or (stripped.startswith(b"<?xml") and b"<svg" in stripped[:512]):
+        return "image/svg+xml"
     if stripped.startswith(b"<html") or stripped.startswith(b"<!doctype html"):
         return "text/html"
     return "application/octet-stream"
+
+
+def parse_pe_header(file_bytes: bytes) -> dict | None:
+    if len(file_bytes) < 64 or file_bytes[:2] != b"MZ":
+        return None
+    try:
+        e_lfanew = struct.unpack_from("<I", file_bytes, 0x3C)[0]
+    except struct.error:
+        return {"valid": False}
+    if e_lfanew < 64 or e_lfanew + 24 > len(file_bytes):
+        return {"valid": False}
+    if file_bytes[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        return {"valid": False}
+    machine, section_count = struct.unpack_from("<HH", file_bytes, e_lfanew + 4)
+    return {"valid": True, "machine": machine, "sections": section_count}
 
 
 def _add_indicator(indicators: list, seen: set, rule: str, points: int, evidence: str) -> int:
     if rule in seen:
         return 0
     seen.add(rule)
-    indicators.append({"rule": rule, "points": points, "evidence": evidence})
+    indicators.append({
+        "rule": rule,
+        "points": points,
+        "evidence": evidence,
+        "advice": INDICATOR_ADVICE.get(rule, ""),
+    })
     return points
 
 
@@ -139,8 +227,17 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
     parts = _filename_parts(filename)
     ext = f".{parts[-1]}" if parts else ""
 
-    executable_mimes = {"application/x-dosexec", "application/x-executable"}
-    if ext in DOCUMENT_EXTS | IMAGE_EXTS and detected_mime in executable_mimes | {"application/x-ole-storage"}:
+    if EICAR_SIGNATURE in file_bytes[:1024] or EICAR_SIGNATURE in file_bytes:
+        score += _add_indicator(
+            indicators,
+            seen,
+            "EICAR_TEST_FILE",
+            0,
+            "Standard EICAR antivirus test signature found. This is a harmless test file.",
+        )
+
+    executable_mimes = {"application/x-dosexec", "application/x-executable", "application/x-ms-shortcut"}
+    if ext in DOCUMENT_EXTS | IMAGE_EXTS and detected_mime in executable_mimes | {"application/x-ole-storage", "application/x-iso9660-image"}:
         score += _add_indicator(
             indicators,
             seen,
@@ -158,8 +255,48 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
             f"High Shannon entropy ({entropy}/8.0) suggests compressed, packed, or encrypted payload.",
         )
 
+    if detected_mime == "application/x-dosexec":
+        pe = parse_pe_header(file_bytes)
+        if pe is not None and not pe.get("valid"):
+            score += _add_indicator(
+                indicators,
+                seen,
+                "PE_INVALID_HEADER",
+                15,
+                "MZ DOS stub found, but the PE header is missing or invalid.",
+            )
+
     text_sample = file_bytes[:65536].decode("latin-1", errors="ignore")
     text_lower = text_sample.lower()
+
+    if detected_mime == "application/x-ms-shortcut" or ext == ".lnk":
+        lnk_needles = ("powershell", "cmd.exe", "wscript", "http://", "https://", ".exe", ".dll", ".ps1", ".js", "\\\\")
+        if any(needle in text_lower for needle in lnk_needles):
+            score += _add_indicator(
+                indicators,
+                seen,
+                "LNK_SUSPICIOUS_TARGET",
+                40,
+                "Windows shortcut (.lnk) references a program, script, or remote path.",
+            )
+
+    if detected_mime == "application/x-iso9660-image" or ext in {".iso", ".img"}:
+        score += _add_indicator(
+            indicators,
+            seen,
+            "DISK_IMAGE_CONTAINER",
+            15,
+            "ISO/IMG disk image detected. These are widely used to bypass 'downloaded file' protections.",
+        )
+
+    if detected_mime == "application/onenote" or ext == ".one":
+        score += _add_indicator(
+            indicators,
+            seen,
+            "ONENOTE_CONTAINER",
+            15,
+            "OneNote section container detected; unexpected .one attachments are a known malware channel.",
+        )
 
     if detected_mime == "application/pdf" or ext == ".pdf":
         if "/javascript" in text_lower or "/js" in text_sample:
@@ -179,8 +316,27 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
                 "PDF contains Launch/OpenAction/EmbeddedFile directives that can execute or drop payloads.",
             )
 
-    if detected_mime == "text/html" or ext in {".html", ".htm"}:
-        if "<script" in text_lower or "javascript:" in text_lower:
+    if detected_mime == "image/svg+xml" or ext == ".svg":
+        if "<script" in text_lower or "javascript:" in text_lower or "onload=" in text_lower:
+            score += _add_indicator(
+                indicators,
+                seen,
+                "SVG_EMBEDDED_SCRIPT",
+                30,
+                "SVG image contains script or event-handler attributes.",
+            )
+
+    if detected_mime == "text/html" or ext in {".html", ".htm", ".hta"}:
+        smuggling_hits = sum(1 for marker in HTML_SMUGGLING_MARKERS if marker in text_lower)
+        if smuggling_hits >= 2:
+            score += _add_indicator(
+                indicators,
+                seen,
+                "HTML_SMUGGLING",
+                35,
+                "HTML uses blob/base64/download patterns typical of HTML smuggling.",
+            )
+        elif "<script" in text_lower or "javascript:" in text_lower:
             score += _add_indicator(
                 indicators,
                 seen,
@@ -218,9 +374,11 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
     return score
 
 
-def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: dict, depth: int) -> int:
+def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: dict, depth: int, deadline: float) -> int:
     score = 0
     if depth > MAX_ARCHIVE_DEPTH:
+        return score
+    if time.perf_counter() > deadline:
         return score
     if not zipfile.is_zipfile(io.BytesIO(file_bytes)):
         return score
@@ -237,11 +395,12 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
     traversal_hits = []
     bomb_hits = []
     macro_hits = []
+    encrypted_hits = []
 
     with archive:
         members = archive.infolist()[:MAX_ARCHIVE_MEMBERS]
         for info in members:
-            if stats["files_inspected"] >= MAX_ARCHIVE_MEMBERS:
+            if stats["files_inspected"] >= MAX_ARCHIVE_MEMBERS or time.perf_counter() > deadline:
                 break
 
             name = info.filename or ""
@@ -264,6 +423,9 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
             if any(marker in lower_name for marker in MACRO_MEMBER_MARKERS):
                 macro_hits.append(name)
 
+            if info.flag_bits & 0x1:
+                encrypted_hits.append(name)
+
             uncompressed = int(info.file_size or 0)
             compressed = int(info.compress_size or 0)
             if compressed > 0 and uncompressed >= ZIP_BOMB_UNCOMPRESSED_MIN:
@@ -271,7 +433,7 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
                 if ratio >= ZIP_BOMB_RATIO_THRESHOLD:
                     bomb_hits.append(f"{name} ({ratio:.0f}:1)")
 
-            if info.is_dir():
+            if info.is_dir() or info.flag_bits & 0x1:
                 continue
 
             child_bytes = b""
@@ -286,7 +448,7 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
             if is_nested_zip:
                 nested_hits.append(name)
                 if child_bytes and depth < MAX_ARCHIVE_DEPTH:
-                    score += inspect_zip_archive(child_bytes, indicators, seen, stats, depth + 1)
+                    score += inspect_zip_archive(child_bytes, indicators, seen, stats, depth + 1, deadline)
 
             if child_bytes:
                 child_entropy = calculate_entropy(child_bytes[:65536] if len(child_bytes) > 65536 else child_bytes)
@@ -339,6 +501,15 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
             f"Hidden archive member(s) found: {hidden_hits[0]}",
         )
 
+    if encrypted_hits:
+        score += _add_indicator(
+            indicators,
+            seen,
+            "ENCRYPTED_ARCHIVE",
+            25,
+            f"Password-protected ZIP member(s) block inspection: {encrypted_hits[0]}. This is a common phishing filter bypass.",
+        )
+
     if macro_hits:
         score += _add_indicator(
             indicators,
@@ -351,8 +522,26 @@ def inspect_zip_archive(file_bytes: bytes, indicators: list, seen: set, stats: d
     return score
 
 
+def build_guidance(severity: str, indicators: list) -> dict:
+    rules = [item["rule"] for item in indicators]
+    if rules == ["EICAR_TEST_FILE"] or (rules and set(rules) <= {"EICAR_TEST_FILE"}):
+        return {
+            "summary": "Antivirus test file recognized.",
+            "next_step": INDICATOR_ADVICE["EICAR_TEST_FILE"],
+        }
+    if "ENCRYPTED_ARCHIVE" in rules:
+        extra = " Because the archive is encrypted, FileGuard could not see the inner files. Do not type a password from an unexpected email."
+    else:
+        extra = ""
+    return {
+        "summary": f"Static inspection finished with {severity} severity.",
+        "next_step": SEVERITY_NEXT_STEP.get(severity, SEVERITY_NEXT_STEP["LOW"]) + extra,
+    }
+
+
 def analyze_file(file_bytes: bytes, filename: str) -> dict:
     started = time.perf_counter()
+    deadline = started + MAX_ANALYZE_SECONDS
     sha256 = hashlib.sha256(file_bytes).hexdigest()
     entropy = calculate_entropy(file_bytes)
     detected_mime = detect_mime(file_bytes)
@@ -364,15 +553,22 @@ def analyze_file(file_bytes: bytes, filename: str) -> dict:
         "files_inspected": 1,
         "archive_members_scanned": 0,
         "max_archive_depth": 0,
+        "files_stored": False,
+        "timed_out": False,
     }
+
+    pe_info = parse_pe_header(file_bytes)
+    if pe_info:
+        stats["pe"] = pe_info
 
     score = 0
     score += inspect_filename_heuristics(filename, indicators, seen)
     score += inspect_content_heuristics(file_bytes, filename, detected_mime, entropy, indicators, seen)
 
     if detected_mime == "application/zip" or zipfile.is_zipfile(io.BytesIO(file_bytes)):
-        score += inspect_zip_archive(file_bytes, indicators, seen, stats, depth=1)
+        score += inspect_zip_archive(file_bytes, indicators, seen, stats, depth=1, deadline=deadline)
 
+    stats["timed_out"] = time.perf_counter() > deadline
     final_score = min(score, 100)
     if final_score >= 75:
         severity = "CRITICAL"
@@ -381,6 +577,9 @@ def analyze_file(file_bytes: bytes, filename: str) -> dict:
     elif final_score >= 25:
         severity = "MEDIUM"
     else:
+        severity = "LOW"
+
+    if any(item["rule"] == "EICAR_TEST_FILE" for item in indicators) and final_score == 0:
         severity = "LOW"
 
     stats["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
@@ -394,5 +593,10 @@ def analyze_file(file_bytes: bytes, filename: str) -> dict:
         "risk_score": final_score,
         "severity": severity,
         "indicators": indicators,
+        "guidance": build_guidance(severity, indicators),
+        "privacy": {
+            "files_stored": False,
+            "bytes_leave_device": True,
+        },
         "stats": stats,
     }

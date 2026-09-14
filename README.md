@@ -2,26 +2,26 @@
 
 **FileGuard** is a lightweight, stateless static file threat analyzer built in Python.
 
-It inspects untrusted files for potential malware or phishing indicators **without executing them**. FileGuard analyzes file contents using security heuristics and produces a transparent, explainable threat score from **0 to 100** with supporting evidence.
+It inspects untrusted files for potential malware or phishing indicators **without executing them**. FileGuard analyzes file contents using security heuristics and produces a transparent, explainable threat score from **0 to 100** with supporting evidence and a plain-language next step.
 
 ## Features
 
-* SHA-256 file hashing
+* On-device browser scan (default) so file bytes never leave the computer
+* Optional in-memory server scan with a 12 MB cap, rate limits, and no disk storage
+* SHA-256 hashing plus optional hash-only lookup against MalwareBazaar (never uploads the file)
 * Shannon entropy analysis (skips naturally compressed formats)
-* Magic-byte file type detection across 10 signatures
-* 14 weighted security indicators per scan
-* File extension mismatch and double-extension detection
-* Right-to-left override (RTLO) filename spoofing detection
-* PDF JavaScript, Launch, and OpenAction inspection
-* Suspicious command-string heuristics (PowerShell, WScript, eval)
-* OLE / Office macro-enabled document detection
+* Magic-byte detection for PE, ELF, PDF, ZIP, OLE, LNK, OneNote, ISO, images, RAR, and 7z
+* 22 weighted security indicators per scan
+* Modern phishing formats: HTML smuggling, SVG script, LNK shortcuts, ISO/IMG, OneNote, encrypted ZIPs
 * Recursive ZIP inspection up to 6 levels and 128 members per upload
-* Zip-slip path traversal, hidden members, nested archives, and zip-bomb ratio checks
-* Explainable risk scoring and evidence
-* Scan coverage stats (rules evaluated, files inspected, depth, elapsed ms)
-* Web dashboard with drag-and-drop uploads
-* Command-line interface for local scanning
-* Stateless, in-memory file processing
+* Zip-slip, zip-bomb ratio, nested archives, macros, and PE header sanity checks
+* EICAR test-file recognition
+* Explainable 0–100 scoring, coverage stats, and “what you should do” guidance
+* Web dashboard and command-line interface
+
+## Privacy
+
+On-device mode runs the same heuristics in your browser with JSZip. Files are not written to disk on the server. Hash reputation sends only a SHA-256 string.
 
 ## Why Entropy Matters
 
@@ -29,20 +29,21 @@ Shannon entropy measures how random or unpredictable a file's binary data is on 
 
 Malware authors may use packing, encryption, or obfuscation to hide malicious code from traditional signature-based detection. These techniques can make file contents appear highly random, resulting in higher entropy.
 
-FileGuard uses high entropy as a **heuristic**, not proof of malware. Naturally compressed formats (ZIP, PNG, JPEG, GIF, RAR, 7z) are excluded from this rule so legitimate archives and images are not penalized for expected randomness.
+FileGuard uses high entropy as a **heuristic**, not proof of malware. Naturally compressed formats (ZIP, PNG, JPEG, GIF, RAR, 7z, ISO) are excluded from this rule so legitimate archives and images are not penalized for expected randomness.
 
 ## Project Structure
 
 ```text
 fileguard/
-├── app.py              # Flask web server and CLI entry point
-├── engine.py           # Static analysis and risk scoring engine
+├── app.py                 # Flask server, CLI, rate limits, hash lookup
+├── engine.py              # Static analysis and risk scoring engine
+├── static/local-engine.js # On-device scan engine
 ├── generate_test_files.py
-├── test_app.py         # Unit and API tests
-├── requirements.txt    # Project dependencies
-├── vercel.json         # Vercel deployment configuration
+├── test_app.py
+├── requirements.txt
+├── vercel.json
 └── templates/
-    └── index.html      # Web dashboard
+    └── index.html
 ```
 
 ## How It Works
@@ -50,25 +51,15 @@ fileguard/
 ```text
 User File
     │
-    ├── Web Upload → POST /api/scan
-    │
+    ├── On-device (default) → static/local-engine.js
+    ├── Web upload → POST /api/scan (in-memory only)
     └── CLI → python app.py scan <file>
                         │
                         ▼
-                    engine.py
-                        │
-        ┌───────────────┼───────────────┐
-        │               │               │
-    SHA-256        Magic Bytes       Entropy
-    Extensions     PDF / OLE         Recursive ZIP
-        │               │               │
-        └───────────────┼───────────────┘
+              22 static heuristics
                         │
                         ▼
-                   Risk Engine (14 indicators)
-                        │
-                        ▼
-         Score + Severity + Evidence + Scan Stats
+     Score + guidance + evidence + stats
 ```
 
 ## Getting Started
@@ -79,56 +70,30 @@ User File
 * Git
 
 ### Installation
-
-```powershell
-git clone https://github.com/your-username/fileguard.git
+```text
+git clone https://github.com/kaorishio15/fileguard.git
 cd fileguard
 
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-
 pip install -r requirements.txt
 ```
 
 ## Running Locally
 
-Start the Flask application:
+Start the Flask application: python app.py
 
-```powershell
-python app.py
-```
-
-Then open:
-
-```text
-http://127.0.0.1:5000
-```
+Then open: http://127.0.0.1:5000
 
 ## Command-Line Usage
-
-Scan a file directly from the terminal:
-
-```powershell
+```text
 python app.py scan test_files/urgent_invoice.pdf.exe
 ```
 
-The CLI returns the file's detected type, SHA-256 hash, entropy, risk score, severity, scan coverage stats, and supporting security indicators.
-
 ## Testing
-
-Run the test suite with:
-
-```powershell
+```text
 pytest -v
 ```
-
-## Future Improvements
-
-* YARA rule integration
-* VirusTotal hash lookups
-* PE executable header analysis
-* Additional file format support
-* Client-side file size validation
 
 ## Disclaimer
 
