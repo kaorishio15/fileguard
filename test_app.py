@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import zipfile
+import zlib
 import pytest
 from app import app, render_report_json, scan_cli
 from engine import (
@@ -83,6 +84,73 @@ def test_pdf_launch_action_detection():
     rules = [ind["rule"] for ind in result["indicators"]]
     assert "PDF_LAUNCH_ACTION" in rules
     assert "SUSPICIOUS_COMMAND_STRINGS" in rules
+
+
+def _flate_pdf(payload: bytes) -> bytes:
+    compressed = zlib.compress(payload)
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(compressed)).encode()
+        + b" /Filter /FlateDecode >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+
+
+def test_compressed_pdf_javascript_is_detected():
+    pdf = _flate_pdf(b"<< /JavaScript (app.alert(1)) >>")
+    assert b"/JavaScript" not in pdf
+    result = analyze_file(pdf, "compressed_script.pdf")
+    match = next(ind for ind in result["indicators"] if ind["rule"] == "EMBEDDED_JAVASCRIPT")
+    assert "compressed" in match["evidence"].lower()
+    assert result["stats"]["pdf_streams_decoded"] >= 1
+
+
+def test_compressed_pdf_launch_action_is_detected():
+    pdf = _flate_pdf(b"<< /OpenAction << /S /Launch /F (cmd.exe) >> >>")
+    assert b"/OpenAction" not in pdf
+    assert b"/Launch" not in pdf
+    result = analyze_file(pdf, "compressed_launch.pdf")
+    rules = [ind["rule"] for ind in result["indicators"]]
+    assert "PDF_LAUNCH_ACTION" in rules
+    match = next(ind for ind in result["indicators"] if ind["rule"] == "PDF_LAUNCH_ACTION")
+    assert "compressed" in match["evidence"].lower()
+
+
+def test_compressed_pdf_without_direct_length():
+    compressed = zlib.compress(b"<< /JavaScript (app.alert(1)) >>")
+    pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n%%EOF\n"
+    assert b"/JavaScript" not in pdf
+    result = analyze_file(pdf, "stream_without_length.pdf")
+    assert "EMBEDDED_JAVASCRIPT" in [ind["rule"] for ind in result["indicators"]]
+
+
+def test_benign_pdfs_stay_low():
+    samples = {
+        "invoice.pdf": _flate_pdf(b"Invoice 1001. Total due 42.00. Thank you for your business."),
+        "quarterly_report.pdf": _flate_pdf(b"Quarterly operations report for the finance team. Page 1 of 2."),
+        "blank_catalog.pdf": (
+            b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Count 0 >>\nendobj\n"
+            b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+        ),
+    }
+    for name, pdf in samples.items():
+        result = analyze_file(pdf, name)
+        rules = [ind["rule"] for ind in result["indicators"]]
+        assert "EMBEDDED_JAVASCRIPT" not in rules, name
+        assert "PDF_LAUNCH_ACTION" not in rules, name
+        assert result["risk_score"] < 25, (name, result["risk_score"], rules)
+
+
+def test_pdf_flate_expansion_is_capped():
+    pdf = _flate_pdf(b"\x00" * (2 * 1024 * 1024))
+    result = analyze_file(pdf, "wide_stream.pdf")
+    assert result["stats"]["elapsed_ms"] < 2500
+    assert result["stats"]["pdf_streams_decoded"] == 1
+    assert result["risk_score"] < 25
+    assert "EMBEDDED_JAVASCRIPT" not in [ind["rule"] for ind in result["indicators"]]
+    assert "PDF_LAUNCH_ACTION" not in [ind["rule"] for ind in result["indicators"]]
 
 
 def test_rtlo_filename_detection():

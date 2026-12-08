@@ -6,6 +6,7 @@ import math
 import struct
 import time
 import zipfile
+import zlib
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -41,6 +42,12 @@ MAX_ARCHIVE_DEPTH = 6
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 MAX_ANALYZE_SECONDS = 2.5
+MAX_PDF_STREAMS = 40
+MAX_PDF_STREAM_SCAN = 80
+MAX_PDF_STREAM_INPUT = 512 * 1024
+MAX_PDF_STREAM_OUTPUT = 256 * 1024
+MAX_PDF_DECODED_TOTAL = 1024 * 1024
+MAX_PDF_DICT_LOOKBACK = 2048
 ZIP_BOMB_RATIO_THRESHOLD = 100
 ZIP_BOMB_UNCOMPRESSED_MIN = 10 * 1024 * 1024
 
@@ -225,7 +232,121 @@ def inspect_filename_heuristics(filename: str, indicators: list, seen: set) -> i
     return score
 
 
-def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: str, entropy: float, indicators: list, seen: set) -> int:
+def _last_pdf_length(lookback: bytes) -> int | None:
+    token = b"/Length"
+    best = None
+    start = 0
+    while True:
+        found = lookback.find(token, start)
+        if found == -1:
+            return best
+        start = found + len(token)
+        nxt = lookback[start:start + 1]
+        if nxt.isalnum():
+            continue
+        index = start
+        while index < len(lookback) and lookback[index] in b" \t\r\n":
+            index += 1
+        end = index
+        while end < len(lookback) and 48 <= lookback[end] <= 57:
+            end += 1
+        if end > index:
+            best = int(lookback[index:end])
+
+
+def _inflate_capped(data: bytes, limit: int) -> bytes | None:
+    if not data or limit <= 0:
+        return None
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        try:
+            decoder = zlib.decompressobj(wbits)
+            out = decoder.decompress(data, limit)
+        except zlib.error:
+            continue
+        if len(out) < limit:
+            try:
+                out += decoder.flush()
+            except zlib.error:
+                pass
+            out = out[:limit]
+        if out:
+            return out
+    return None
+
+
+def decode_pdf_flate_streams(file_bytes: bytes, deadline: float) -> tuple[bytes, int]:
+    """Inflate FlateDecode streams up to a hard output cap. Image streams are skipped."""
+    pieces: list[bytes] = []
+    total = 0
+    attempts = 0
+    decoded = 0
+    seen_keywords = 0
+    cursor = 0
+    while (
+        seen_keywords < MAX_PDF_STREAM_SCAN
+        and attempts < MAX_PDF_STREAMS
+        and total < MAX_PDF_DECODED_TOTAL
+        and time.perf_counter() <= deadline
+    ):
+        found = file_bytes.find(b"stream", cursor)
+        if found == -1:
+            break
+        cursor = found + 6
+        seen_keywords += 1
+        if found >= 3 and file_bytes[found - 3:found] == b"end":
+            continue
+        if found > 0 and file_bytes[found - 1] not in b" \t\r\n>":
+            continue
+        if cursor >= len(file_bytes):
+            continue
+        if file_bytes[cursor:cursor + 2] == b"\r\n":
+            data_start = cursor + 2
+        elif file_bytes[cursor] in (10, 13):
+            data_start = cursor + 1
+        else:
+            continue
+
+        lookback = file_bytes[max(0, found - MAX_PDF_DICT_LOOKBACK):found]
+        if b"/FlateDecode" not in lookback:
+            continue
+        if b"/Subtype /Image" in lookback or b"/Subtype/Image" in lookback:
+            continue
+
+        length = _last_pdf_length(lookback)
+        if length is None:
+            end = file_bytes.find(b"endstream", data_start, data_start + MAX_PDF_STREAM_INPUT)
+            if end == -1:
+                chunk = file_bytes[data_start:data_start + MAX_PDF_STREAM_INPUT]
+            else:
+                chunk = file_bytes[data_start:end]
+                if chunk.endswith(b"\r\n"):
+                    chunk = chunk[:-2]
+                elif chunk.endswith((b"\n", b"\r")):
+                    chunk = chunk[:-1]
+        else:
+            chunk = file_bytes[data_start:data_start + min(max(length, 0), MAX_PDF_STREAM_INPUT)]
+
+        attempts += 1
+        room = min(MAX_PDF_STREAM_OUTPUT, MAX_PDF_DECODED_TOTAL - total)
+        inflated = _inflate_capped(chunk, room)
+        if not inflated:
+            continue
+        pieces.append(inflated)
+        total += len(inflated)
+        decoded += 1
+    return b"\n".join(pieces), decoded
+
+
+def inspect_content_heuristics(
+    file_bytes: bytes,
+    filename: str,
+    detected_mime: str,
+    entropy: float,
+    indicators: list,
+    seen: set,
+    stats: dict | None = None,
+    deadline: float | None = None,
+) -> int:
     score = 0
     parts = _filename_parts(filename)
     ext = f".{parts[-1]}" if parts else ""
@@ -269,6 +390,9 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
                 "MZ DOS stub found, but the PE header is missing or invalid.",
             )
 
+    if deadline is None:
+        deadline = time.perf_counter() + MAX_ANALYZE_SECONDS
+
     text_sample = file_bytes[:65536].decode("latin-1", errors="ignore")
     text_lower = text_sample.lower()
 
@@ -302,21 +426,35 @@ def inspect_content_heuristics(file_bytes: bytes, filename: str, detected_mime: 
         )
 
     if detected_mime == "application/pdf" or ext == ".pdf":
-        if "/javascript" in text_lower or "/js" in text_sample:
+        decoded, decoded_count = decode_pdf_flate_streams(file_bytes, deadline)
+        if stats is not None:
+            stats["pdf_streams_decoded"] = decoded_count
+        pdf_text = text_sample
+        pdf_lower = text_lower
+        if decoded:
+            pdf_text = text_sample + "\n" + decoded.decode("latin-1", errors="ignore")
+            pdf_lower = pdf_text.lower()
+        javascript_in_raw = "/javascript" in text_lower or "/JS" in text_sample
+        launch_in_raw = any(marker in text_lower for marker in PDF_LAUNCH_MARKERS)
+        if "/javascript" in pdf_lower or "/JS" in pdf_text:
             score += _add_indicator(
                 indicators,
                 seen,
                 "EMBEDDED_JAVASCRIPT",
                 30,
-                "PDF structure contains embedded JavaScript tags.",
+                "PDF structure contains embedded JavaScript tags."
+                if javascript_in_raw
+                else "Compressed PDF stream contains embedded JavaScript tags.",
             )
-        if any(marker in text_lower for marker in PDF_LAUNCH_MARKERS):
+        if any(marker in pdf_lower for marker in PDF_LAUNCH_MARKERS):
             score += _add_indicator(
                 indicators,
                 seen,
                 "PDF_LAUNCH_ACTION",
                 25,
-                "PDF contains Launch/OpenAction/EmbeddedFile directives that can execute or drop payloads.",
+                "PDF contains Launch/OpenAction/EmbeddedFile directives that can execute or drop payloads."
+                if launch_in_raw
+                else "Compressed PDF stream contains Launch, OpenAction, or EmbeddedFile directives.",
             )
 
     if detected_mime == "image/svg+xml" or ext == ".svg":
@@ -566,7 +704,9 @@ def analyze_file(file_bytes: bytes, filename: str, scan_mode: str = "server") ->
 
     score = 0
     score += inspect_filename_heuristics(filename, indicators, seen)
-    score += inspect_content_heuristics(file_bytes, filename, detected_mime, entropy, indicators, seen)
+    score += inspect_content_heuristics(
+        file_bytes, filename, detected_mime, entropy, indicators, seen, stats, deadline
+    )
 
     if detected_mime == "application/zip" or zipfile.is_zipfile(io.BytesIO(file_bytes)):
         score += inspect_zip_archive(file_bytes, indicators, seen, stats, depth=1, deadline=deadline)

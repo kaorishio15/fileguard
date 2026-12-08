@@ -1,5 +1,6 @@
 import os
 import zipfile
+import zlib
 
 from engine import EICAR_SIGNATURE, LNK_MAGIC, ONENOTE_MAGIC
 
@@ -23,6 +24,30 @@ with open(os.path.join(TEST_DIR, "malicious_script.pdf"), "wb") as f:
 
 with open(os.path.join(TEST_DIR, "launch_action.pdf"), "wb") as f:
     f.write(b"%PDF-1.4 /OpenAction << /S /Launch /F (cmd.exe) >>")
+
+
+def _flate_pdf(payload: bytes) -> bytes:
+    compressed = zlib.compress(payload)
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(compressed)).encode()
+        + b" /Filter /FlateDecode >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+
+
+with open(os.path.join(TEST_DIR, "benign_invoice.pdf"), "wb") as f:
+    f.write(_flate_pdf(b"Invoice 1001. Total due 42.00. Thank you for your business."))
+
+with open(os.path.join(TEST_DIR, "benign_report.pdf"), "wb") as f:
+    f.write(_flate_pdf(b"Quarterly operations report for the finance team. Page 1 of 2."))
+
+with open(os.path.join(TEST_DIR, "compressed_javascript.pdf"), "wb") as f:
+    f.write(_flate_pdf(b"<< /JavaScript (app.alert(1)) >>"))
+
+with open(os.path.join(TEST_DIR, "compressed_launch.pdf"), "wb") as f:
+    f.write(_flate_pdf(b"<< /OpenAction << /S /Launch /F (cmd.exe) >> >>"))
 
 with open(os.path.join(TEST_DIR, "legacy_macro.doc"), "wb") as f:
     f.write(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"Root Entry VBA Macros")

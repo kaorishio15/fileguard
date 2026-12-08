@@ -15,6 +15,7 @@ It inspects untrusted files for potential malware or phishing indicators **witho
 * Modern phishing formats: HTML smuggling, SVG script, LNK shortcuts, ISO/IMG, OneNote, encrypted ZIPs
 * Recursive ZIP inspection up to 6 levels and 128 members per upload
 * Zip-slip, zip-bomb ratio, nested archives, macros, and PE header sanity checks
+* PDF FlateDecode streams are inflated, with a size cap, before JavaScript and launch-action checks
 * EICAR test-file recognition
 * Explainable 0–100 scoring, coverage stats, and “what you should do” guidance
 * JSON report download from the results page, and the same report from the command line

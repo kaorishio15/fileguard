@@ -12,6 +12,12 @@
     const MAX_ARCHIVE_DEPTH = 6;
     const MAX_MEMBER_BYTES = 2 * 1024 * 1024;
     const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+    const MAX_PDF_STREAMS = 40;
+    const MAX_PDF_STREAM_SCAN = 80;
+    const MAX_PDF_STREAM_INPUT = 512 * 1024;
+    const MAX_PDF_STREAM_OUTPUT = 256 * 1024;
+    const MAX_PDF_DECODED_TOTAL = 1024 * 1024;
+    const MAX_PDF_DICT_LOOKBACK = 2048;
     const ZIP_BOMB_RATIO_THRESHOLD = 100;
     const ZIP_BOMB_UNCOMPRESSED_MIN = 10 * 1024 * 1024;
 
@@ -155,7 +161,143 @@
         return score;
     }
 
-    function inspectContent(u8, filename, mime, entropy, indicators, seen) {
+    function indexOfBytes(u8, pattern, from) {
+        const start = from || 0;
+        for (let i = start; i <= u8.length - pattern.length; i += 1) {
+            let matched = true;
+            for (let j = 0; j < pattern.length; j += 1) {
+                if (u8[i + j] !== pattern[j]) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return i;
+        }
+        return -1;
+    }
+
+    function bytesToLatin1(u8) {
+        let out = "";
+        const step = 8192;
+        for (let i = 0; i < u8.length; i += step) {
+            out += String.fromCharCode.apply(null, u8.subarray(i, Math.min(u8.length, i + step)));
+        }
+        return out;
+    }
+
+    function lastPdfLength(lookback) {
+        const token = "/Length";
+        let best = null;
+        let start = 0;
+        while (start < lookback.length) {
+            const found = lookback.indexOf(token, start);
+            if (found === -1) return best;
+            start = found + token.length;
+            const nxt = lookback.charAt(start);
+            if (nxt && /[A-Za-z0-9]/.test(nxt)) continue;
+            let index = start;
+            while (index < lookback.length && " \t\r\n".indexOf(lookback.charAt(index)) !== -1) index += 1;
+            let end = index;
+            while (end < lookback.length && lookback.charCodeAt(end) >= 48 && lookback.charCodeAt(end) <= 57) end += 1;
+            if (end > index) best = parseInt(lookback.slice(index, end), 10);
+        }
+        return best;
+    }
+
+    async function inflateCapped(bytes, limit) {
+        if (typeof DecompressionStream === "undefined" || !bytes.length || limit <= 0) return null;
+        const formats = ["deflate", "deflate-raw"];
+        for (let format = 0; format < formats.length; format += 1) {
+            let reader = null;
+            try {
+                const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(formats[format]));
+                reader = stream.getReader();
+                const parts = [];
+                let total = 0;
+                while (total < limit) {
+                    const step = await reader.read();
+                    if (step.done) break;
+                    const value = step.value;
+                    const room = limit - total;
+                    if (value.length > room) {
+                        parts.push(value.subarray(0, room));
+                        total += room;
+                        break;
+                    }
+                    parts.push(value);
+                    total += value.length;
+                }
+                try { await reader.cancel(); } catch (err) { /* stream already closed */ }
+                if (!total) continue;
+                const out = new Uint8Array(total);
+                let offset = 0;
+                parts.forEach((part) => {
+                    out.set(part, offset);
+                    offset += part.length;
+                });
+                return out;
+            } catch (err) {
+                if (reader) {
+                    try { await reader.cancel(); } catch (ignore) { /* stream already closed */ }
+                }
+            }
+        }
+        return null;
+    }
+
+    async function decodePdfFlate(u8) {
+        const streamToken = [0x73, 0x74, 0x72, 0x65, 0x61, 0x6d];
+        const pieces = [];
+        let total = 0;
+        let attempts = 0;
+        let decoded = 0;
+        let seenKeywords = 0;
+        let cursor = 0;
+        while (seenKeywords < MAX_PDF_STREAM_SCAN && attempts < MAX_PDF_STREAMS && total < MAX_PDF_DECODED_TOTAL) {
+            const found = indexOfBytes(u8, streamToken, cursor);
+            if (found < 0) break;
+            cursor = found + streamToken.length;
+            seenKeywords += 1;
+            if (found >= 3 && u8[found - 3] === 0x65 && u8[found - 2] === 0x6e && u8[found - 1] === 0x64) continue;
+            if (found > 0 && " \t\r\n>".indexOf(String.fromCharCode(u8[found - 1])) === -1) continue;
+            if (cursor >= u8.length) continue;
+            let dataStart = cursor;
+            if (u8[cursor] === 13 && u8[cursor + 1] === 10) dataStart = cursor + 2;
+            else if (u8[cursor] === 10 || u8[cursor] === 13) dataStart = cursor + 1;
+            else continue;
+
+            const lookback = bytesToLatin1(u8.subarray(Math.max(0, found - MAX_PDF_DICT_LOOKBACK), found));
+            if (lookback.indexOf("/FlateDecode") === -1) continue;
+            if (lookback.indexOf("/Subtype /Image") !== -1 || lookback.indexOf("/Subtype/Image") !== -1) continue;
+
+            const length = lastPdfLength(lookback);
+            let chunk;
+            if (length === null) {
+                const end = indexOfBytes(u8, [0x65, 0x6e, 0x64, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d], dataStart);
+                const endAt = end === -1 || end > dataStart + MAX_PDF_STREAM_INPUT ? dataStart + MAX_PDF_STREAM_INPUT : end;
+                let sliceEnd = Math.min(endAt, u8.length);
+                chunk = u8.subarray(dataStart, sliceEnd);
+                if (end !== -1 && end <= dataStart + MAX_PDF_STREAM_INPUT) {
+                    if (chunk.length >= 2 && chunk[chunk.length - 2] === 13 && chunk[chunk.length - 1] === 10) chunk = chunk.subarray(0, chunk.length - 2);
+                    else if (chunk.length && (chunk[chunk.length - 1] === 10 || chunk[chunk.length - 1] === 13)) chunk = chunk.subarray(0, chunk.length - 1);
+                }
+            } else {
+                const take = Math.min(Math.max(length, 0), MAX_PDF_STREAM_INPUT);
+                chunk = u8.subarray(dataStart, Math.min(u8.length, dataStart + take));
+            }
+
+            attempts += 1;
+            const room = Math.min(MAX_PDF_STREAM_OUTPUT, MAX_PDF_DECODED_TOTAL - total);
+            const inflated = await inflateCapped(chunk, room);
+            if (!inflated) continue;
+            pieces.push(bytesToLatin1(inflated));
+            total += inflated.length;
+            decoded += 1;
+        }
+        return { text: pieces.join("\n"), count: decoded };
+    }
+
+    function inspectContent(u8, filename, mime, entropy, indicators, seen, pdfDecodedText) {
         let score = 0;
         const parts = filenameParts(filename);
         const ext = parts.length ? "." + parts[parts.length - 1] : "";
@@ -204,11 +346,31 @@
         }
 
         if (mime === "application/pdf" || ext === ".pdf") {
-            if (lower.indexOf("/javascript") !== -1 || text.indexOf("/JS") !== -1) {
-                score += addIndicator(indicators, seen, "EMBEDDED_JAVASCRIPT", 30, "PDF structure contains embedded JavaScript tags.");
+            const pdfText = pdfDecodedText ? text + "\n" + pdfDecodedText : text;
+            const pdfLower = pdfDecodedText ? pdfText.toLowerCase() : lower;
+            const javascriptInRaw = lower.indexOf("/javascript") !== -1 || text.indexOf("/JS") !== -1;
+            const launchInRaw = ["/launch", "/openaction", "/embeddedfile"].some((marker) => lower.indexOf(marker) !== -1);
+            if (pdfLower.indexOf("/javascript") !== -1 || pdfText.indexOf("/JS") !== -1) {
+                score += addIndicator(
+                    indicators,
+                    seen,
+                    "EMBEDDED_JAVASCRIPT",
+                    30,
+                    javascriptInRaw
+                        ? "PDF structure contains embedded JavaScript tags."
+                        : "Compressed PDF stream contains embedded JavaScript tags."
+                );
             }
-            if (["/launch", "/openaction", "/embeddedfile"].some((m) => lower.indexOf(m) !== -1)) {
-                score += addIndicator(indicators, seen, "PDF_LAUNCH_ACTION", 25, "PDF contains Launch/OpenAction/EmbeddedFile directives that can execute or drop payloads.");
+            if (["/launch", "/openaction", "/embeddedfile"].some((marker) => pdfLower.indexOf(marker) !== -1)) {
+                score += addIndicator(
+                    indicators,
+                    seen,
+                    "PDF_LAUNCH_ACTION",
+                    25,
+                    launchInRaw
+                        ? "PDF contains Launch/OpenAction/EmbeddedFile directives that can execute or drop payloads."
+                        : "Compressed PDF stream contains Launch, OpenAction, or EmbeddedFile directives."
+                );
             }
         }
 
@@ -385,7 +547,14 @@
 
         let score = 0;
         score += inspectFilename(filename, indicators, seen);
-        score += inspectContent(u8, filename, mime, entropy, indicators, seen);
+        const pdfName = String(filename || "").toLowerCase().endsWith(".pdf");
+        let pdfDecodedText = "";
+        if (mime === "application/pdf" || pdfName) {
+            const decodedPdf = await decodePdfFlate(u8);
+            pdfDecodedText = decodedPdf.text;
+            stats.pdf_streams_decoded = decodedPdf.count;
+        }
+        score += inspectContent(u8, filename, mime, entropy, indicators, seen, pdfDecodedText);
         if (mime === "application/zip" || startsWith(u8, [0x50, 0x4b, 0x03, 0x04])) {
             score += await inspectZip(u8, indicators, seen, stats, 1);
         }
