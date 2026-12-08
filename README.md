@@ -17,6 +17,7 @@ It inspects untrusted files for potential malware or phishing indicators **witho
 * Zip-slip, zip-bomb ratio, nested archives, macros, and PE header sanity checks
 * EICAR test-file recognition
 * Explainable 0–100 scoring, coverage stats, and “what you should do” guidance
+* JSON report download from the results page, and the same report from the command line
 * Web dashboard and command-line interface
 
 ## Privacy
@@ -88,7 +89,11 @@ Then open: http://127.0.0.1:5000
 ## Command-Line Usage
 ```text
 python app.py scan test_files/urgent_invoice.pdf.exe
+python app.py scan test_files/urgent_invoice.pdf.exe --json
+python app.py scan test_files/urgent_invoice.pdf.exe -o report.json
 ```
+
+`--json` prints the report on stdout. `-o` writes that same JSON to a file. The web **Download JSON** button saves this report too. `privacy.scan_mode` is `cli`, `local`, or `server` depending on where the scan ran. The file bytes are not included.
 
 ## Testing
 ```text

@@ -7,6 +7,7 @@ import struct
 import time
 import zipfile
 from collections import Counter
+from datetime import datetime, timezone
 
 SECURITY_INDICATORS = [
     "DOUBLE_EXTENSION",
@@ -32,6 +33,8 @@ SECURITY_INDICATORS = [
     "PE_INVALID_HEADER",
     "EICAR_TEST_FILE",
 ]
+
+REPORT_VERSION = 1
 
 MAX_ARCHIVE_MEMBERS = 128
 MAX_ARCHIVE_DEPTH = 6
@@ -539,7 +542,7 @@ def build_guidance(severity: str, indicators: list) -> dict:
     }
 
 
-def analyze_file(file_bytes: bytes, filename: str) -> dict:
+def analyze_file(file_bytes: bytes, filename: str, scan_mode: str = "server") -> dict:
     started = time.perf_counter()
     deadline = started + MAX_ANALYZE_SECONDS
     sha256 = hashlib.sha256(file_bytes).hexdigest()
@@ -585,6 +588,8 @@ def analyze_file(file_bytes: bytes, filename: str) -> dict:
     stats["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
 
     return {
+        "report_version": REPORT_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "filename": filename,
         "sha256": sha256,
         "size": len(file_bytes),
@@ -596,7 +601,8 @@ def analyze_file(file_bytes: bytes, filename: str) -> dict:
         "guidance": build_guidance(severity, indicators),
         "privacy": {
             "files_stored": False,
-            "bytes_leave_device": True,
+            "bytes_leave_device": scan_mode == "server",
+            "scan_mode": scan_mode,
         },
         "stats": stats,
     }

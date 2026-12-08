@@ -115,12 +115,15 @@
                     <h3 class="text-lg font-bold text-slate-900" id="risk-headline" tabindex="-1">Risk assessment complete</h3>
                     <p id="scan-mode-label" class="text-xs text-slate-500 mt-1"></p>
                 </div>
-                <div class="flex items-center space-x-4 w-full md:w-auto justify-between md:justify-end border-t md:border-t-0 pt-4 md:pt-0 border-slate-200">
+                <div class="flex flex-col sm:flex-row sm:items-center gap-4 w-full md:w-auto sm:justify-between md:justify-end border-t md:border-t-0 pt-4 md:pt-0 border-slate-200">
                     <div class="text-left md:text-right">
                         <p class="text-xs text-slate-500 mb-0.5">Risk score</p>
                         <p class="text-2xl font-bold font-mono tracking-tight text-slate-900" id="risk-score-display">0<span class="text-sm text-slate-400 font-normal">/100</span></p>
                     </div>
-                    <button type="button" onclick="resetScanner()" class="px-5 py-2.5 bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold rounded-xl">Scan another</button>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" id="download-json-btn" class="px-4 py-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-xl">Download JSON</button>
+                        <button type="button" onclick="resetScanner()" class="px-5 py-2.5 bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold rounded-xl">Scan another</button>
+                    </div>
                 </div>
             </div>
 
@@ -269,6 +272,21 @@
             errorMessage.textContent = message;
             errorCard.classList.remove('hidden');
         }
+
+        document.getElementById('download-json-btn').addEventListener('click', () => {
+            if (!lastReport) return;
+            const blob = new Blob([JSON.stringify(lastReport, null, 2) + '\n'], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            const safeName = String(lastReport.filename || 'scan').split(/[/\\]/).pop().replace(/[^\w.\-]+/g, '_').replace(/^\.+/, '').slice(0, 80) || 'scan';
+            const suffix = String(lastReport.sha256 || '').slice(0, 8);
+            link.href = url;
+            link.download = suffix ? `fileguard-${safeName}-${suffix}.json` : `fileguard-${safeName}.json`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            URL.revokeObjectURL(url);
+        });
 
         document.getElementById('hash-lookup-btn').addEventListener('click', async () => {
             const resultEl = document.getElementById('hash-lookup-result');

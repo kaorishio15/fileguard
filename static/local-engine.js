@@ -399,6 +399,8 @@
         stats.elapsed_ms = Math.round((performance.now() - started) * 100) / 100;
 
         return {
+            report_version: 1,
+            generated_at: new Date().toISOString(),
             filename,
             sha256,
             size: u8.length,

@@ -1,18 +1,24 @@
 import io
+import json
 import os
+import subprocess
+import sys
 import zipfile
 import pytest
-from app import app
+from app import app, render_report_json, scan_cli
 from engine import (
     EICAR_SIGNATURE,
     LNK_MAGIC,
     MAX_ARCHIVE_MEMBERS,
     MAX_UPLOAD_BYTES,
     ONENOTE_MAGIC,
+    REPORT_VERSION,
     SECURITY_INDICATORS,
     analyze_file,
     calculate_entropy,
 )
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
 def test_calculate_entropy_zero_and_uniform():
@@ -25,6 +31,10 @@ def test_analyze_clean_file():
     result = analyze_file(content, "document.txt")
 
     assert result["filename"] == "document.txt"
+    assert result["report_version"] == REPORT_VERSION
+    assert result["generated_at"].endswith("Z")
+    assert result["privacy"]["scan_mode"] == "server"
+    assert result["privacy"]["bytes_leave_device"] is True
     assert result["risk_score"] == 0
     assert result["severity"] == "LOW"
     assert len(result["indicators"]) == 0
@@ -209,6 +219,8 @@ def test_index_route(client):
     assert b"FileGuard" in response.data
     assert b"local-scan" in response.data
     assert b"Privacy" in response.data
+    assert b"download-json-btn" in response.data
+    assert b"Download JSON" in response.data
 
 
 def test_scan_api_no_file(client):
@@ -231,6 +243,24 @@ def test_scan_api_valid_file(client):
     assert json_data["stats"]["indicators_evaluated"] == len(SECURITY_INDICATORS)
     assert json_data["guidance"]["next_step"]
     assert json_data["privacy"]["files_stored"] is False
+    assert json_data["privacy"]["scan_mode"] == "server"
+    assert json_data["report_version"] == REPORT_VERSION
+    assert "report_version" in json_data
+    assert set(json_data) == {
+        "report_version",
+        "generated_at",
+        "filename",
+        "sha256",
+        "size",
+        "detected_type",
+        "entropy",
+        "risk_score",
+        "severity",
+        "indicators",
+        "guidance",
+        "privacy",
+        "stats",
+    }
 
 
 def test_scan_api_file_too_large(client):
@@ -243,3 +273,73 @@ def test_hash_lookup_rejects_file_bytes(client):
     response = client.post("/api/hash-lookup", json={"sha256": "not-a-hash"})
     assert response.status_code == 400
     assert b"hash" in response.data.lower()
+
+
+def test_cli_json_matches_saved_file(tmp_path, capsys):
+    sample = tmp_path / "note.txt"
+    sample.write_bytes(b"Hello world! This is a benign text file.")
+    report_path = tmp_path / "note-report.json"
+
+    code = scan_cli([str(sample), "--json", "-o", str(report_path)])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "FileGuard Analysis" not in captured.out
+    from_stdout = json.loads(captured.out)
+    from_file = json.loads(report_path.read_text(encoding="utf-8"))
+    assert from_stdout == from_file
+    assert captured.out == render_report_json(from_stdout)
+    assert from_file["report_version"] == REPORT_VERSION
+    assert from_file["privacy"]["scan_mode"] == "cli"
+    assert from_file["privacy"]["bytes_leave_device"] is False
+    assert from_file["privacy"]["files_stored"] is False
+    assert "size" in from_file
+    assert from_file["filename"] == str(sample)
+
+    expected = analyze_file(sample.read_bytes(), str(sample), scan_mode="cli")
+    assert set(from_file) == set(expected)
+    assert from_file["sha256"] == expected["sha256"]
+    assert from_file["risk_score"] == expected["risk_score"]
+    assert from_file["indicators"] == expected["indicators"]
+    assert from_file["guidance"] == expected["guidance"]
+
+
+def test_cli_summary_still_prints_and_writes_report(tmp_path, capsys):
+    sample = tmp_path / "note.txt"
+    sample.write_bytes(b"Hello world! This is a benign text file.")
+    report_path = tmp_path / "note-report.json"
+
+    code = scan_cli([str(sample), "-o", str(report_path)])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "FileGuard Analysis" in captured.out
+    assert f"Report:     {report_path}" in captured.out
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["severity"] == "LOW"
+    assert saved["privacy"]["scan_mode"] == "cli"
+
+
+def test_cli_missing_file(tmp_path, capsys):
+    missing = tmp_path / "nope.bin"
+    code = scan_cli([str(missing)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "not found" in captured.err.lower()
+
+
+def test_cli_entrypoint_json(tmp_path):
+    sample = tmp_path / "note.txt"
+    sample.write_bytes(b"ticket me")
+    completed = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "app.py"), "scan", str(sample), "--json"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["privacy"]["scan_mode"] == "cli"
+    assert report["size"] == len(b"ticket me")
+    assert "FileGuard Analysis" not in completed.stdout

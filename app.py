@@ -1,4 +1,6 @@
+import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -75,12 +77,7 @@ def scan_api():
             "error": f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
         }), 413
 
-    report = analyze_file(file_bytes, uploaded.filename)
-    report["privacy"] = {
-        "files_stored": False,
-        "bytes_leave_device": True,
-        "scan_mode": "server",
-    }
+    report = analyze_file(file_bytes, uploaded.filename, scan_mode="server")
     return jsonify(report)
 
 
@@ -135,29 +132,76 @@ def hash_lookup():
     })
 
 
-if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "scan":
-        filepath = sys.argv[2]
-        with open(filepath, "rb") as handle:
-            res = analyze_file(handle.read(), filepath)
-        stats = res.get("stats", {})
-        guidance = res.get("guidance", {})
-        print("\n--- FileGuard Analysis ---")
-        print(f"File:      {res['filename']}")
-        print(f"SHA-256:    {res['sha256']}")
-        print(f"Type:       {res['detected_type']}")
-        print(f"Entropy:    {res['entropy']}/8.0")
-        print(f"Risk Score: {res['risk_score']} / 100 ({res['severity']})")
-        print(
-            f"Stats:      {stats.get('indicators_evaluated', 0)} rules evaluated | "
-            f"{stats.get('files_inspected', 1)} files inspected | "
-            f"{stats.get('archive_members_scanned', 0)} archive members | "
-            f"depth {stats.get('max_archive_depth', 0)} | "
-            f"{stats.get('elapsed_ms', 0)} ms"
-        )
-        print(f"Next step:  {guidance.get('next_step', '')}")
-        print(f"Indicators: {len(res['indicators'])}")
-        for ind in res["indicators"]:
-            print(f"  - [{ind['rule']}] (+{ind['points']} pts): {ind['evidence']}")
+def render_report_json(report: dict) -> str:
+    """JSON text for the web download and the CLI. Same key order, same indent."""
+    return json.dumps(report, indent=2) + "\n"
+
+
+def _print_scan_summary(report: dict) -> None:
+    stats = report.get("stats", {})
+    guidance = report.get("guidance", {})
+    print("\n--- FileGuard Analysis ---")
+    print(f"File:       {report['filename']}")
+    print(f"SHA-256:    {report['sha256']}")
+    print(f"Type:       {report['detected_type']}")
+    print(f"Entropy:    {report['entropy']}/8.0")
+    print(f"Risk Score: {report['risk_score']} / 100 ({report['severity']})")
+    print(
+        f"Stats:      {stats.get('indicators_evaluated', 0)} rules evaluated | "
+        f"{stats.get('files_inspected', 1)} files inspected | "
+        f"{stats.get('archive_members_scanned', 0)} archive members | "
+        f"depth {stats.get('max_archive_depth', 0)} | "
+        f"{stats.get('elapsed_ms', 0)} ms"
+    )
+    print(f"Next step:  {guidance.get('next_step', '')}")
+    print(f"Indicators: {len(report['indicators'])}")
+    for ind in report["indicators"]:
+        print(f"  - [{ind['rule']}] (+{ind['points']} pts): {ind['evidence']}")
+
+
+def _write_report(report: dict, path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(render_report_json(report))
+
+
+def scan_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python app.py scan",
+        description="Inspect a file. --json and -o emit the same report the web UI downloads.",
+    )
+    parser.add_argument("filepath", help="Path to the file to inspect")
+    parser.add_argument("--json", action="store_true", help="Print the JSON report on stdout")
+    parser.add_argument("-o", "--output", metavar="PATH", help="Write the JSON report to this file")
+    args = parser.parse_args(argv)
+
+    if not os.path.isfile(args.filepath):
+        print(f"File not found: {args.filepath}", file=sys.stderr)
+        return 1
+
+    try:
+        with open(args.filepath, "rb") as handle:
+            report = analyze_file(handle.read(), args.filepath, scan_mode="cli")
+    except OSError as exc:
+        print(f"Could not read file: {exc}", file=sys.stderr)
+        return 1
+
+    if args.output:
+        try:
+            _write_report(report, args.output)
+        except OSError as exc:
+            print(f"Could not write report: {exc}", file=sys.stderr)
+            return 1
+
+    if args.json:
+        sys.stdout.write(render_report_json(report))
     else:
-        app.run(port=5000, debug=True)
+        _print_scan_summary(report)
+        if args.output:
+            print(f"Report:     {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "scan":
+        raise SystemExit(scan_cli(sys.argv[2:]))
+    app.run(port=5000, debug=True)
